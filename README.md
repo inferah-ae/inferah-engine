@@ -89,8 +89,8 @@ CONFIDENCE: HIGH
 The `[Δ…]` tag names the measure each step is decomposing, so the units are explicit:
 steps 1–2 are in **GMV dollars**, step 3 is in **AOV dollars** (the rate/mix split is on the
 average, not the total). Read it as: **GMV −11.2% → concentrated in Westland → driven by AOV
-→ a mix shift toward cheaper promo orders**, every step reconciled, confidence high. Or open
-[`notebooks/demo.ipynb`](notebooks/demo.ipynb) for the annotated walkthrough.
+→ a mix shift toward cheaper promo orders**, every step reconciled, confidence high. Run
+`python -m inferah_engine.demo` for the full annotated walkthrough of all three scenarios.
 
 ### It refuses to guess
 
@@ -203,14 +203,17 @@ The base table (`sql/schema.sql`) is **flat on purpose** — the engine wants on
 not a star schema. `PostgresSource` already supported every aggregate this pack needs (`SUM`,
 `COUNT(*)`, `COUNT(DISTINCT …)`, ratios), so **no engine change was required** for the DB path.
 
-## LLM guess vs. the engine (notebook)
+## LLM guess vs. the engine — the benchmark
 
-[`notebooks/llm_vs_engine.ipynb`](notebooks/llm_vs_engine.ipynb) answers one question —
-*"GMV fell, why?"* — two ways on the same data: **(1)** just ask an LLM (fluent, but it blames
-"more aggressive discounting" — a lever that never moved — and the answer isn't deterministic or
-reconciled), and **(2)** run this engine **pulled straight from git**, which proves the cause is
-a cuisine **MIX** shift and reconciles at every step. It's the Simpson case where narration and
-accounting diverge. The notebook installs the engine from GitHub, so it runs anywhere (e.g. Colab).
+The companion repo **[inferah-bench](https://github.com/inferah-ae/inferah-bench)** measures
+exactly this, rigorously: on 28 constructed "why did the metric move?" cases (ground truth by
+construction, deterministic scoring, no LLM-judge), it compares a bare SQL agent, the same
+agent handed exhaustive docs, and an agent whose only tool is this engine. Headline: a bare
+agent confidently explains pure noise in ~70% of runs and fabricates supporting numbers; the
+engine-backed arm abstains when the cause is off-data, never invents an explanation, and a
+pure-code narrator over the engine's verified output reproduces 100% of the time at zero LLM
+cost. It's the Simpson case — where fluent narration and honest accounting diverge — turned
+into a score.
 
 ## Built on
 
