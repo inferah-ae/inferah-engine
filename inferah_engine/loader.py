@@ -38,6 +38,7 @@ def _node(d: dict) -> Node:
         segment_dims=list(d.get("segment_dims", [])),
         sign=int(d.get("sign", 1)),
         note=d.get("note", ""),
+        abstain_if_diffuse=bool(d.get("abstain_if_diffuse", False)),
         children=[_node(c) for c in d.get("children", [])],
     )
 
