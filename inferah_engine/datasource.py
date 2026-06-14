@@ -11,6 +11,8 @@ Both are constructed with a MEASURE REGISTRY ({name: Measure}); that registry �
 not hardcoded column names — is what every aggregate resolves through.
 """
 from __future__ import annotations
+import re
+
 import pandas as pd
 
 from .measures import Measure
@@ -91,25 +93,57 @@ class PostgresSource:
             periods={"0": ("2026-05-11","2026-05-18"), "1": ("2026-05-18","2026-05-25")},
             measures=GMV_MEASURES,
         )
+
+    Identifiers (base view, period column, segment dimensions, measure
+    columns) come from the pack/config — never from end-user input — but they
+    are still validated against a strict pattern and double-quoted, and every
+    *value* (period bounds, filter values) is passed as a bound parameter.
+    So even a hostile pack or a stray segment value can't inject SQL.
     """
+
+    _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
     def __init__(self, url, base_view, period_col, periods, measures: dict[str, Measure]):
         from sqlalchemy import create_engine
         self.engine = create_engine(url)            # use a READ-ONLY role
-        self.base_view = base_view
-        self.period_col = period_col
+        self.base_view = self._qualified(base_view)
+        self.period_col = self._ident(period_col)
         self.periods = periods                      # {"0": (start,end), "1": (start,end)}
         self.measures = measures
 
-    def _where(self, period, filters):
-        s, e = self.periods[period]
-        clauses = [f"{self.period_col} >= '{s}'", f"{self.period_col} < '{e}'"]
-        for col, val in (filters or {}).items():
-            clauses.append(f"{col} = '{val}'")
-        return " AND ".join(clauses)
+    @classmethod
+    def _ident(cls, name: str) -> str:
+        """Validate a single SQL identifier and return it double-quoted."""
+        if not isinstance(name, str) or not cls._IDENT.match(name):
+            raise ValueError(f"unsafe SQL identifier: {name!r}")
+        return f'"{name}"'
 
-    def _scalar(self, sql) -> float:
-        return float(pd.read_sql(sql, self.engine)["v"].iloc[0] or 0.0)
+    @classmethod
+    def _qualified(cls, name: str) -> str:
+        """Validate a possibly schema-qualified name (schema.table)."""
+        return ".".join(cls._ident(p) for p in name.split("."))
+
+    def _where(self, period, filters):
+        """Return (clause, params) with values bound, identifiers quoted."""
+        s, e = self.periods[period]
+        clauses = [f"{self.period_col} >= :p_start", f"{self.period_col} < :p_end"]
+        params = {"p_start": s, "p_end": e}
+        for i, (col, val) in enumerate((filters or {}).items()):
+            key = f"f{i}"
+            clauses.append(f"{self._ident(col)} = :{key}")
+            params[key] = val
+        return " AND ".join(clauses), params
+
+    def _scalar(self, sql, params) -> float:
+        from sqlalchemy import text
+        return float(pd.read_sql(text(sql), self.engine, params=params)["v"].iloc[0] or 0.0)
+
+    def _expr(self, m: Measure) -> str:
+        if m.kind == "count":
+            return f"COUNT(DISTINCT {self._ident(m.column)})" if m.distinct else "COUNT(*)"
+        if m.kind == "sum":
+            return f"COALESCE(SUM({self._ident(m.column)}),0)"
+        raise ValueError(f"need an extensive measure, got {m.kind!r}")
 
     def aggregate(self, period, measure, filters=None) -> float:
         m = self.measures[measure]
@@ -117,29 +151,22 @@ class PostgresSource:
             num = self.aggregate(period, m.numerator, filters)
             den = self.aggregate(period, m.denominator, filters)
             return float(num / den) if den else 0.0
-        w = self._where(period, filters)
-        if m.kind == "count":
-            expr = f"COUNT(DISTINCT {m.column})" if m.distinct else "COUNT(*)"
-            return self._scalar(f"SELECT {expr} v FROM {self.base_view} WHERE {w}")
-        if m.kind == "sum":
-            return self._scalar(
-                f"SELECT COALESCE(SUM({m.column}),0) v FROM {self.base_view} WHERE {w}")
-        raise ValueError(f"unknown measure kind {m.kind!r}")
+        w, params = self._where(period, filters)
+        return self._scalar(
+            f"SELECT {self._expr(m)} v FROM {self.base_view} WHERE {w}", params)
 
     def segment(self, period, measure, dim, filters=None) -> dict:
+        from sqlalchemy import text
         m = self.measures[measure]
-        w = self._where(period, filters)
-        if m.kind == "count":
-            expr = f"COUNT(DISTINCT {m.column})" if m.distinct else "COUNT(*)"
-        elif m.kind == "sum":
-            expr = f"COALESCE(SUM({m.column}),0)"
-        else:
+        if not m.extensive:
             raise ValueError(f"segment() needs an extensive measure, got {m.kind!r}")
+        w, params = self._where(period, filters)
+        d = self._ident(dim)
         # NULL dimension values are excluded by GROUP BY here just as NaN keys are
         # dropped in pandas — the reconciliation gate is what flags the resulting gap.
-        sql = (f"SELECT {dim} seg, {expr} v FROM {self.base_view} "
-               f"WHERE {w} AND {dim} IS NOT NULL GROUP BY {dim}")
-        df = pd.read_sql(sql, self.engine)
+        sql = (f"SELECT {d} seg, {self._expr(m)} v FROM {self.base_view} "
+               f"WHERE {w} AND {d} IS NOT NULL GROUP BY {d}")
+        df = pd.read_sql(text(sql), self.engine, params=params)
         return {r["seg"]: float(r["v"]) for _, r in df.iterrows()}
 
     def ratio_segment(self, period, measure, dim, filters=None) -> dict:
