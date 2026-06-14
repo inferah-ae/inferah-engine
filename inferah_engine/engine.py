@@ -32,6 +32,9 @@ class Params:
     segment_dominance: float = 0.55   # a segment must own >= this share to drill into it
     recon_tol_pct: float = 0.5        # a step "reconciles" if residual <= this
     abstain_residual_pct: float = 1.5  # above this, refuse to localize -> honest abstain
+    concentration_min: float = 0.55   # a winning effect must be this concentrated in ONE
+                                      # segment to count as localizable; below it the move
+                                      # is "diffuse" (spread evenly) -> opt-in abstain
     max_steps: int = 8
 
 
@@ -166,7 +169,7 @@ def investigate(src, tree, p0="0", p1="1", filters=None, *, params: Params = Par
             dim = rate_ch.segment_dims[0]
             t0 = src.ratio_segment(p0, node.measure, dim, filters)
             t1 = src.ratio_segment(p1, node.measure, dim, filters)
-            rate_eff, mix_eff, _ = mix_shift(t0, t1)
+            rate_eff, mix_eff, detail = mix_shift(t0, t1)
             parts = {rate_ch.id: rate_eff, mix_ch.id: mix_eff}
             dratio = local_delta
             rec = reconcile(dratio, parts, params.recon_tol_pct)
@@ -175,6 +178,40 @@ def investigate(src, tree, p0="0", p1="1", filters=None, *, params: Params = Par
             share = abs(parts[winner] / dratio) if dratio else 0.0
             res.steps.append(Step("mix", f"{scope} · rate vs mix by {dim}", node.measure,
                                   parts, rec, winner, share))
+
+            # honest abstain (same gate as the segment axis): if rate + mix can't
+            # account for the parent change, the move lives in rows this partition
+            # can't see (e.g. an unmapped/NULL dimension) — refuse to localize.
+            if not rec.ok and rec.residual_pct > params.abstain_residual_pct:
+                res.abstained = True
+                res.unreconciled = (
+                    f"splitting {node.measure} into rate vs mix by {dim} leaves "
+                    f"{rec.residual_pct:.0f}% of the {dratio:+.4f} move unexplained — a "
+                    f"driver this tree does not model (e.g. a dimension not in the tree).")
+                res.leaf = f"Unreconciled — refusing to localize within {scope}."
+                res.confidence = "low"
+                return res
+
+            # diffuse abstain (opt-in per pack via the rate node's abstain_if_diffuse):
+            # the split reconciles, but the WITHIN-segment rate effect won and is spread
+            # ~evenly across every segment — no segment concentrates it. A move that is
+            # equally present everywhere is not localizable to any modeled dimension; the
+            # cause sits OUTSIDE the tree (e.g. a market-wide event hitting all alike).
+            if winner == rate_ch.id and getattr(rate_ch, "abstain_if_diffuse", False):
+                seg = {k: d["rate"] for k, d in detail.items()}
+                tot = sum(abs(v) for v in seg.values())
+                conc = (max(abs(v) for v in seg.values()) / tot) if tot else 0.0
+                if conc < params.concentration_min:
+                    res.abstained = True
+                    res.unreconciled = (
+                        f"the {dratio:+.4f} move is spread evenly across every {dim} "
+                        f"(no segment holds more than {conc*100:.0f}% of the rate effect) "
+                        f"— not localizable to any modeled dimension; the cause lies "
+                        f"outside the tree (e.g. a market-wide event).")
+                    res.leaf = f"Diffuse — refusing to localize within {scope}."
+                    res.confidence = "low"
+                    return res
+
             res.leaf = (mix_ch.note if winner == mix_ch.id else rate_ch.note) \
                 or f"{winner} is the dominant driver."
             break
@@ -197,9 +234,15 @@ def investigate(src, tree, p0="0", p1="1", filters=None, *, params: Params = Par
 
 
 # ----------------------------- rendering -----------------------------
+def _fmt_delta(x):
+    # extensive metrics move in whole units (GMV, orders); a ratio root moves in
+    # small fractions — show enough precision so it doesn't collapse to "-0".
+    return f"{x:,.0f}" if abs(x) >= 1 else f"{x:+.4f}"
+
+
 def render(res: Result, metric_label="GMV") -> str:
     out = []
-    out.append(f"{metric_label} change: {res.parent_delta:,.0f} ({res.parent_pct:+.1f}%)")
+    out.append(f"{metric_label} change: {_fmt_delta(res.parent_delta)} ({res.parent_pct:+.1f}%)")
     if not res.significant:
         out.append("  " + res.leaf); return "\n".join(out)
     out.append("-" * 64)
@@ -207,7 +250,8 @@ def render(res: Result, metric_label="GMV") -> str:
         tag = {"factor": "FACTOR", "segment": "WHERE ", "compose": "COMPOSE",
                "mix": "RATE/MIX"}[s.kind]
         flag = "OK " if s.recon.ok else f"FAIL {s.recon.residual_pct:.1f}%"
-        out.append(f"[{i}] {tag} | {s.scope}   [Δ{s.measure}]   reconcile:{flag}")
+        out.append(f"[{i}] {tag} | {s.scope}   [Δ{s.measure}]   reconcile:{flag}"
+                   f"   share {s.winner_share*100:.0f}%")
         for k, v in sorted(s.parts.items(), key=lambda kv: -abs(kv[1])):
             mark = " <-- winner" if k == s.winner else ""
             out.append(f"        {k:<12} {v:>14,.2f}{mark}")
@@ -226,7 +270,7 @@ def narrate(res: Result, metric_label="GMV") -> str:
         return f"{metric_label} did not move significantly ({res.parent_pct:+.1f}%)."
     if res.abstained:
         return (f"{metric_label} moved {res.parent_pct:+.1f}%, but the tree can't "
-                f"reconcile it — {res.unreconciled} Refusing to guess.")
+                f"localize it — {res.unreconciled} Refusing to guess.")
     where = next((s for s in res.steps
                   if s.kind == "segment" and s.winner_share >= SEGMENT_DOMINANCE), None)
     factor = next((s for s in res.steps if s.kind == "factor"), None)

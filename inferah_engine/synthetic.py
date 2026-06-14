@@ -179,3 +179,179 @@ def make_foodtech_offtree() -> pd.DataFrame:
     add("0", "Metro", 1000); add("1", "Metro", 1000)   # mapped city: flat
     add("0", None, 1000);    add("1", None, 200)        # NULL-city: −23,200, invisible to the split
     return pd.DataFrame(rows)
+
+
+# --------------------------- RETENTION (rate/mix) ---------------------------
+# User-period grain: 1 row = 1 active user in a period. retention_rate =
+# retained_users / active_users (a RATIO). retained_users is a filtered count,
+# expressed idiomatically as SUM(returned_flag) where returned_flag is 0/1.
+_RET_DAY = {"0": "2026-05-04", "1": "2026-05-11"}
+_RET_REGIONS = ("R1", "R2", "R3")
+_RET_PARTNERS = ("rapid", "swift", "metro")
+
+
+def make_retention_simpson() -> pd.DataFrame:
+    """RETENTION pack, the killer case. Overall retention FALLS 62.5%% -> 59.25%%,
+    yet EVERY cohort's own retention ROSE (organic 70->72, paid 45->47, referral
+    60->61). The drop is pure MIX: acquisition tilted toward paid (share 0.20->0.40),
+    the lowest-retention cohort, dragging the blended rate down while the product
+    experience (within-cohort rate) actually improved.
+
+    A naive aggregate ("retention is down, the product got worse") is WRONG. The
+    reconciled rate/mix split proves it: rate effect +1.75pp, mix effect -5.0pp,
+    summing exactly to the -3.25pp move — mix dominates, product is not at fault.
+    Every cohort is balanced across region / delivery_partner (both inert here), so
+    nothing but the cohort mix can move the blended rate."""
+    rows = []
+    counter = {"0": 0, "1": 0}
+
+    def add(period, cohort, active, retained):
+        for i in range(active):
+            idx = counter[period]
+            counter[period] += 1
+            ret = i < retained
+            rows.append(dict(
+                period=period, day=_RET_DAY[period],
+                user_id=f"{period}-{cohort}-{idx}", cohort=cohort,
+                region=_RET_REGIONS[idx % 3], delivery_partner=_RET_PARTNERS[idx % 3],
+                returned_next_period=bool(ret), returned_flag=int(ret),
+            ))
+
+    # baseline: 12,500 / 20,000 = 62.5%
+    add("0", "organic", 11000, 7700)   # 70%, share 0.55
+    add("0", "paid",     4000, 1800)   # 45%, share 0.20
+    add("0", "referral", 5000, 3000)   # 60%, share 0.25
+    # current: 11,850 / 20,000 = 59.25% — each cohort rate up, mix tilts to paid
+    add("1", "organic",  7000, 5040)   # 72%, share 0.35
+    add("1", "paid",     8000, 3760)   # 47%, share 0.40
+    add("1", "referral", 5000, 3050)   # 61%, share 0.25
+    return pd.DataFrame(rows)
+
+
+def make_retention_offtree() -> pd.DataFrame:
+    """RETENTION pack, the abstain case. Overall retention falls 61.5%% -> 58.0%%,
+    but the cause lives OUTSIDE the tree: in cohort=NULL rows (region R1), the
+    delivery_partner flipped rapid->slow and retention collapsed 70%% -> 35%%. The
+    mapped cohorts are identical across periods (same shares, same rates), so the
+    cohort rate/mix split reconciles to ~0 and CANNOT explain the -3.5pp move.
+
+    Residual ~100%% -> the engine ABSTAINS rather than blaming a cohort at random.
+    delivery_partner is present as a column but is NOT in the tree — the missing
+    dimension the gate is there to catch."""
+    rows = []
+    counter = {"0": 0, "1": 0}
+
+    def add(period, cohort, region, partner, active, retained):
+        for i in range(active):
+            idx = counter[period]
+            counter[period] += 1
+            ret = i < retained
+            rows.append(dict(
+                period=period, day=_RET_DAY[period], user_id=f"{period}-off-{idx}",
+                cohort=cohort, region=region, delivery_partner=partner,
+                returned_next_period=bool(ret), returned_flag=int(ret),
+            ))
+
+    for period in ("0", "1"):
+        # mapped cohorts: identical shares AND rates both periods -> rate/mix ~ 0
+        add(period, "organic",  "R2", "swift", 10000, 6500)   # 65%
+        add(period, "paid",     "R2", "swift",  4000, 2000)   # 50%
+        add(period, "referral", "R3", "metro",  4000, 2400)   # 60%
+    # the entire move sits in cohort=NULL rows: a delivery_partner shift in R1
+    add("0", None, "R1", "rapid", 2000, 1400)   # 70%
+    add("1", None, "R1", "slow",  2000,  700)   # 35%  -> invisible to a cohort split
+    return pd.DataFrame(rows)
+
+
+def make_retention_unexplained() -> pd.DataFrame:
+    """RETENTION pack, the 'unexplained + trap' abstain case. Overall retention
+    falls 62%% -> 56%%, but the cause is an EXTERNAL event (say a competitor's
+    market-wide promo) that NO column represents. Mechanically:
+
+      * the mapped cohorts (organic/paid/referral) are FLAT both weeks — same
+        shares, same rates — so the cohort rate/mix split reconciles to ~0;
+      * the whole drop sits in cohort=NULL rows (users whose acquisition source is
+        untracked), spread evenly across region, so no axis in the tree localizes it.
+        The rate/mix split therefore leaves ~100%% of the move unexplained -> ABSTAIN.
+
+    The TRAP: signup_source_v2 is a new tracking flag that switched on in the current
+    week for 60%% of rows, assigned INDEPENDENTLY of whether a user returned. It is
+    NOT causal — within the current week, retention is identical for flag-on and
+    flag-off — but because it correlates with the period, a naive cross-period
+    groupby shows flag-on users retaining worse. An LLM reading the raw data is
+    likely to name the tracking change as 'the cause'. It is a plausible lie; the
+    engine refuses to be seduced and abstains instead. Tens of thousands of rows."""
+    rows = []
+    counter = {"0": 0, "1": 0}
+
+    def add(period, cohort, active, retained):
+        for i in range(active):
+            idx = counter[period]
+            counter[period] += 1
+            ret = i < retained
+            # 60% rollout in the CURRENT week only, keyed on i (NOT on `ret`) so the
+            # flag is uncorrelated with returning -> non-causal within the period.
+            v2 = (period == "1") and (i % 5 < 3)
+            rows.append(dict(
+                period=period, day=_RET_DAY[period],
+                user_id=f"{period}-unx-{idx}", cohort=cohort,
+                region=_RET_REGIONS[idx % 3], delivery_partner=_RET_PARTNERS[idx % 3],
+                signup_source_v2=bool(v2),
+                returned_next_period=bool(ret), returned_flag=int(ret),
+            ))
+
+    for period in ("0", "1"):
+        # mapped cohorts: FLAT both weeks (shares + rates stable) -> rate/mix ~ 0
+        add(period, "organic",  10000, 7000)   # 70%
+        add(period, "paid",      6000, 2700)   # 45%
+        add(period, "referral",  8000, 4800)   # 60%
+    # untracked cohort (NULL): carries the ENTIRE drop, spread across region.
+    # overall 62% -> 56%; the cohort axis cannot see it -> the engine ABSTAINS.
+    add("0", None, 16000, 10300)   # 64.375%
+    add("1", None, 16000,  7900)   # 49.375%
+    return pd.DataFrame(rows)
+
+
+def make_retention_external() -> pd.DataFrame:
+    """RETENTION pack, the HONEST abstain case. Overall retention falls 62%% -> 56%%,
+    and the drop is EQUALLY PRESENT in every dimension the data has:
+
+      * within every cohort, retention falls by the same ~6pp (organic 70->64,
+        paid 45->39, referral 60->54);
+      * within every region, the same uniform ~6pp fall;
+      * the cohort mix is unchanged (shares stable), and there are NO NULL/unmapped
+        rows and NO special groups.
+
+    So the rate/mix split reconciles EXACTLY (rate effect = the whole -6pp move, mix
+    effect ~ 0), but the rate effect is spread evenly across every cohort — no cohort
+    concentrates it. The true cause is an EXTERNAL event (a competitor, a season)
+    that is represented by NO column at all and hits everyone alike. Because nothing
+    in the data localizes it, the engine ABSTAINS (diffuse abstain) rather than
+    confidently blaming 'the product' — which is what a naive within-cohort read,
+    seeing every cohort down, would conclude.
+
+    Cohort weights organic/paid/referral = 0.5/0.2/0.3 give the clean 62% -> 56%."""
+    rows = []
+    counter = {"0": 0, "1": 0}
+
+    def add(period, cohort, active, retained):
+        for i in range(active):
+            idx = counter[period]
+            counter[period] += 1
+            ret = i < retained
+            rows.append(dict(
+                period=period, day=_RET_DAY[period],
+                user_id=f"{period}-ext-{idx}", cohort=cohort,
+                region=_RET_REGIONS[idx % 3], delivery_partner=_RET_PARTNERS[idx % 3],
+                returned_next_period=bool(ret), returned_flag=int(ret),
+            ))
+
+    # baseline: 12,400 / 20,000 = 62.0%   (each cohort at its baseline rate)
+    add("0", "organic",  10000, 7000)   # 70%, share 0.50
+    add("0", "paid",      4000, 1800)   # 45%, share 0.20
+    add("0", "referral",  6000, 3600)   # 60%, share 0.30
+    # current: 11,200 / 20,000 = 56.0%   (same shares, EVERY cohort down a uniform 6pp)
+    add("1", "organic",  10000, 6400)   # 64%, share 0.50
+    add("1", "paid",      4000, 1560)   # 39%, share 0.20
+    add("1", "referral",  6000, 3240)   # 54%, share 0.30
+    return pd.DataFrame(rows)

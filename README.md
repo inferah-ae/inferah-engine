@@ -167,6 +167,51 @@ additive composition** node (`M = Σ ±child`, e.g. AOV's `− Discount`) and **
 measures (`MAU = COUNT(DISTINCT user_id)`, intensive — never dim-split). Both are driven off
 the registry and covered by tests.
 
+## Local Postgres — run the deep pack against a real DB
+
+The same engine runs over SQL aggregates instead of an in-memory frame — only the
+[`PostgresSource`](inferah_engine/datasource.py) changes, the walk is identical. A throwaway
+local Postgres, one flat order-grain base table, a deterministic seeder, and a runner are
+included. Full sequence:
+
+```bash
+# 1. start a local Postgres (postgres:16, host port 5433, local-only creds)
+docker compose up -d
+
+# 2. point the tools at it
+export INFERAH_PG_URL="postgresql+psycopg2://inferah:inferah@localhost:5433/inferah"
+export INFERAH_PG_DSN="host=localhost port=5433 dbname=inferah user=inferah password=inferah"
+
+# 3. one flat table `orders_clean` + a computed base view `gmv_deep_base`
+#    (the view enforces base-view discipline and aliases columns to the pack's registry)
+psql "$INFERAH_PG_URL" -f sql/schema.sql
+
+# 4. deterministic seed: 44.4k order-grain rows, two weekly periods,
+#    a Simpson MIX shift to promo orders in one cuisine in one city (GMV −10.7%, orders flat)
+python scripts/seed_postgres.py
+
+# 5. run the deep pack against Postgres — should reconcile to the promo-penetration MIX leaf
+python scripts/run_on_postgres.py
+```
+
+Step 5 prints the full walk: `WHERE city=Metro → FACTOR AOV → COMPOSE −Discount →
+FACTOR PromoPenetration → RATE/MIX by cuisine = MIX`, every step `reconcile:OK`, `CONFIDENCE:
+HIGH`. The seeder also plants `is_test=true` / `status<>'delivered'` rows with wild values so
+the base-view discipline visibly drops 2,400 of them. `docker compose down -v` tears it down.
+
+The base table (`sql/schema.sql`) is **flat on purpose** — the engine wants one wide base view,
+not a star schema. `PostgresSource` already supported every aggregate this pack needs (`SUM`,
+`COUNT(*)`, `COUNT(DISTINCT …)`, ratios), so **no engine change was required** for the DB path.
+
+## LLM guess vs. the engine (notebook)
+
+[`notebooks/llm_vs_engine.ipynb`](notebooks/llm_vs_engine.ipynb) answers one question —
+*"GMV fell, why?"* — two ways on the same data: **(1)** just ask an LLM (fluent, but it blames
+"more aggressive discounting" — a lever that never moved — and the answer isn't deterministic or
+reconciled), and **(2)** run this engine **pulled straight from git**, which proves the cause is
+a cuisine **MIX** shift and reconciles at every step. It's the Simpson case where narration and
+accounting diverge. The notebook installs the engine from GitHub, so it runs anywhere (e.g. Colab).
+
 ## Built on
 
 This reuses **established** decomposition / RCA ideas rather than inventing them: the
@@ -186,7 +231,8 @@ and [ruptures](https://github.com/deepcharles/ruptures). Maturity, not reinventi
   same engine
 - property tests + CI (`pytest`, GitHub Actions) and a zero-setup demo
   (`python -m inferah_engine.demo`)
-- a read-only Postgres source (same interface, swap-in — see notebook §3)
+- a Postgres source (same interface, swap-in) with a one-command local setup —
+  `docker compose` + `sql/schema.sql` + `scripts/seed_postgres.py` + `scripts/run_on_postgres.py`
 
 **Roadmap (not here yet):**
 

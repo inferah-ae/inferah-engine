@@ -23,6 +23,9 @@ class Node:
     segment_dims: list = field(default_factory=list)   # axis-B dims to test, e.g. ["country"]
     sign: int = 1                     # for summand children: +1 (adds) or -1 (subtracts)
     note: str = ""                    # human hint, read by the narrator only
+    abstain_if_diffuse: bool = False  # rate node opt-in: abstain when the within-segment
+                                      # rate effect wins but is spread evenly (no segment
+                                      # concentrates it) -> cause is off the tree
 
 
 # ---- example pack: GMV drop investigation (food-delivery flavour) ----

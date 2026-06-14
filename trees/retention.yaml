@@ -1,0 +1,40 @@
+# Frozen pack (retention). DATA, not code.
+# Generic example — no business-specific names. The metric is a RATIO, so the
+# whole story is rate vs mix (Simpson):
+#
+#   retention_rate = retained_users / active_users
+#
+# It can fall either because users actually retain worse (RATE) or because the
+# acquisition MIX tilted toward a lower-retention cohort while every cohort's own
+# rate held or improved (MIX). A naive aggregate cannot tell these apart; the
+# reconciled rate/mix split can, and abstains when the move lives off the tree.
+
+measures:
+  active_users:    {kind: count}                                    # extensive: COUNT(*) of active users
+  retained_users:  {kind: sum, column: returned_flag}               # extensive: SUM(returned_flag), a 0/1 filtered count
+  retention_rate:  {kind: ratio, numerator: retained_users, denominator: active_users}
+
+tree:
+  id: retention_rate
+  label: Retention rate
+  measure: retention_rate
+  relation: root
+  segment_dims: [cohort, region]
+  note: "retention_rate = retained_users / active_users."
+  children:
+    - id: retention_rate_effect
+      label: "Retention - rate"
+      measure: retention_rate
+      relation: rate
+      segment_dims: [cohort]
+      # If the within-cohort rate effect wins but is spread evenly across every cohort
+      # (no cohort concentrates it), the drop is equally present everywhere -> not
+      # localizable to any modeled dimension -> abstain (the cause is off the tree).
+      abstain_if_diffuse: true
+      note: "Within-cohort retention actually changed (product / experience got better or worse)."
+    - id: retention_mix_effect
+      label: "Retention - mix"
+      measure: retention_rate
+      relation: mix
+      segment_dims: [cohort]
+      note: "Acquisition mix shifted toward a lower-retention cohort (e.g. paid) - per-cohort retention held, so the product is not at fault (Simpson)."

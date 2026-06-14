@@ -14,6 +14,9 @@ data/*.parquet
 *.sqlite
 *.sqlite3
 
+# --- throwaway local Postgres cluster (scripts/local_pg.py bootstrap) ---
+.localpg/
+
 # --- python / jupyter caches ---
 __pycache__/
 *.py[cod]
@@ -27,3 +30,6 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# --- local notebooks (may contain credentials; not for git) ---
+notebooks/
