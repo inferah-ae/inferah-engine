@@ -187,7 +187,7 @@ export INFERAH_PG_DSN="host=localhost port=5433 dbname=inferah user=inferah pass
 
 # 3. one flat table `orders_clean` + a computed base view `gmv_deep_base`
 #    (the view enforces base-view discipline and aliases columns to the pack's registry)
-psql "$INFERAH_PG_URL" -f sql/schema.sql
+psql "$INFERAH_PG_DSN" -f sql/schema.sql
 
 # 4. deterministic seed: 44.4k order-grain rows, two weekly periods,
 #    a Simpson MIX shift to promo orders in one cuisine in one city (GMV −10.7%, orders flat)
