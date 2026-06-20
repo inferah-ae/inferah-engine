@@ -1,5 +1,8 @@
 # Inferah Engine
 
+[![ci](https://github.com/inferah-ae/inferah-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/inferah-ae/inferah-engine/actions/workflows/ci.yml)
+
+
 **A deterministic engine for *why did this metric change?*** — it decomposes the change
 over a hypothesis tree you define, checks every step reconciles, and refuses to guess
 when it doesn't.
